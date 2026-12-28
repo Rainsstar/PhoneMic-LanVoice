@@ -1,0 +1,73 @@
+plugins {
+    id 'com.android.application'
+}
+
+def versionProps = new Properties()
+def versionPropsFile = rootProject.file('version.properties')
+if (versionPropsFile.exists()) {
+    versionPropsFile.withInputStream { versionProps.load(it) }
+}
+int vCode = (versionProps.getProperty('VERSION_CODE') ?: '1').toInteger()
+String vName = (versionProps.getProperty('VERSION_NAME') ?: '1.0.0').trim()
+
+android {
+    namespace 'com.dx.lanvoice'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.dx.lanvoice'
+        minSdk 26
+        targetSdk 35
+        versionCode vCode
+        versionName vName
+    }
+
+    // 签名配置：优先读取 GitHub Actions 环境变量，其次读取本地 gitignored 的 keystore.properties，均无时回退 debug 签名
+    def keystoreProps = new Properties()
+    def keystorePropsFile = rootProject.file('keystore.properties')
+    if (keystorePropsFile.exists()) {
+        keystorePropsFile.withInputStream { keystoreProps.load(it) }
+    }
+    def releaseStorePath = System.getenv('ANDROID_KEYSTORE_PATH') ?: keystoreProps.getProperty('storeFile')
+    def releaseStorePassword = System.getenv('ANDROID_STORE_PASSWORD') ?: keystoreProps.getProperty('storePassword')
+    def releaseKeyAlias = System.getenv('ANDROID_KEY_ALIAS') ?: keystoreProps.getProperty('keyAlias')
+    def releaseKeyPassword = System.getenv('ANDROID_KEY_PASSWORD') ?: keystoreProps.getProperty('keyPassword')
+    def releaseStoreFile = releaseStorePath ? rootProject.file(releaseStorePath) : null
+    def hasReleaseSigning = releaseStoreFile != null && releaseStoreFile.exists() && releaseStorePassword && releaseKeyAlias && releaseKeyPassword
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            release {
+                storeFile releaseStoreFile
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+                enableV1Signing true
+                enableV2Signing true
+                enableV3Signing true
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+        }
+        release {
+            debuggable false
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            signingConfig hasReleaseSigning ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    // 零外部依赖，纯 Android 原生 SDK，编译极快且无需拉取额外库
+}

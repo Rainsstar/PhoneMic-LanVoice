@@ -1,0 +1,32 @@
+# .NET build & publish outputs (root-anchored so AndroidApp/app/ is kept!)
+/bin/
+/obj/
+/build_out/
+/app/
+/app_v2/
+/releases/
+/SetupHelper/bin/
+/SetupHelper/obj/
+
+# Android build outputs & local SDK / signing secrets
+AndroidApp/.gradle/
+AndroidApp/build/
+AndroidApp/app/build/
+AndroidApp/local.properties
+AndroidApp/keystore.properties
+AndroidApp/*.jks
+AndroidApp/*.keystore
+*.jks
+*.keystore
+
+# Third-party virtual audio driver binaries (link to upstream in README)
+/VirtualAudioDriver/
+
+# IDE & OS temporary files
+.vs/
+.idea/
+*.user
+*.suo
+*.log
+Thumbs.db
+.DS_Store

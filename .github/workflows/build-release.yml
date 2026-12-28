@@ -27,7 +27,7 @@ jobs:
       - name: Publish Windows App (Release)
         shell: pwsh
         run: |
-          dotnet publish LanVoiceInput.csproj -c Release -o dist/app_v2 --no-self-contained --nologo
+          dotnet publish LanVoiceInput.csproj -c Release -r win-x64 -o dist/app_v2 --no-self-contained --nologo
           Copy-Item "启动语音联动.bat" -Destination "dist/"
           Copy-Item "安装开源虚拟声卡.bat" -Destination "dist/"
           Copy-Item "install_virtual_audio.ps1" -Destination "dist/"

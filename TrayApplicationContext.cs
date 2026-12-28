@@ -10,12 +10,19 @@ public sealed class TrayApplicationContext : ApplicationContext
     private readonly TextInjector _injector;
     private readonly WebServer _server;
     private readonly UdpMicReceiver _micReceiver;
+    private readonly LocalAsrService _localAsr;
     private readonly ClipboardWatcher _clipboardWatcher;
     private readonly NotifyIcon _trayIcon;
     private readonly System.Windows.Forms.Timer _micStatusTimer;
+    private readonly CancellationTokenSource _focusWatchCts = new();
+    private Task? _focusWatchTask;
+    private volatile bool _isEditableInputFocused;
+    private string _focusedAppName = "";
 
     private readonly ToolStripMenuItem _statusMenuItem;
     private readonly ToolStripMenuItem _micOutputMenu;
+    private readonly ToolStripMenuItem _localAsrMenuItem;
+    private readonly ToolStripMenuItem _requireFocusMenuItem;
     private readonly ToolStripMenuItem _modeClipboardItem;
     private readonly ToolStripMenuItem _modeSendInputItem;
     private readonly ToolStripMenuItem _autoEnterItem;
@@ -28,12 +35,20 @@ public sealed class TrayApplicationContext : ApplicationContext
     {
         _config = AppConfig.Load();
 
-        _qrWindow = new QrWindow(_config, ResetTokenAsync, PushUpdateAsync, RefreshMenuChecks);
+        _qrWindow = new QrWindow(
+            _config,
+            ResetTokenAsync,
+            PushUpdateAsync,
+            RefreshMenuChecks,
+            OnLocalAsrToggled,
+            DownloadAsrModelAsync,
+            OnRequireFocusToggled);
         _ = _qrWindow.Handle;
 
         _injector = new TextInjector(_qrWindow, () => _config);
         _server = new WebServer(_config, _injector);
         _micReceiver = new UdpMicReceiver(_config);
+        _localAsr = new LocalAsrService(_config);
         _clipboardWatcher = new ClipboardWatcher(() => _injector.IsSuppressingClipboardMonitor);
 
         _idleIcon = CreateTrayIcon(connected: false);
@@ -42,6 +57,8 @@ public sealed class TrayApplicationContext : ApplicationContext
         _statusMenuItem = new ToolStripMenuItem("状态：等待手机扫码") { Enabled = false };
         _micOutputMenu = new ToolStripMenuItem("无线麦克风输出设备");
         _micOutputMenu.DropDownOpening += (_, _) => PopulateMicOutputDevicesMenu();
+        _localAsrMenuItem = new ToolStripMenuItem("本地离线识别上屏 (SenseVoice)", null, (_, _) => ToggleLocalAsrFromMenu());
+        _requireFocusMenuItem = new ToolStripMenuItem("仅焦点在输入框时识别", null, (_, _) => ToggleRequireFocusFromMenu());
         _modeClipboardItem = new ToolStripMenuItem("无痕剪贴板粘贴（推荐）", null, (_, _) => SetMode(InjectionMode.ClipboardRestore));
         _modeSendInputItem = new ToolStripMenuItem("SendInput Unicode 直输", null, (_, _) => SetMode(InjectionMode.SendInputUnicode));
         _autoEnterItem = new ToolStripMenuItem("上屏后自动回车", null, (_, _) => ToggleAutoEnter());
@@ -61,6 +78,8 @@ public sealed class TrayApplicationContext : ApplicationContext
         menu.Items.Add("重置连接码", null, async (_, _) => await ResetTokenAsync());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_micOutputMenu);
+        menu.Items.Add(_localAsrMenuItem);
+        menu.Items.Add(_requireFocusMenuItem);
         menu.Items.Add(modeMenu);
         menu.Items.Add(_autoEnterItem);
         menu.Items.Add(_autoStartItem);
@@ -85,6 +104,30 @@ public sealed class TrayApplicationContext : ApplicationContext
         _server.NotificationRequested += OnNotificationRequested;
         _micReceiver.ActivityLogged += msg => _qrWindow.SetActivity(msg);
         _micReceiver.StreamingStateChanged += OnMicStreamingChanged;
+        _micReceiver.AudioFrameReceived += (buf, offset, len, sr) =>
+        {
+            if (!_config.LocalAsrEnabled) return;
+            if (_config.LocalAsrRequireInputFocus && !_isEditableInputFocused) return;
+            _localAsr.FeedPcm16(buf, offset, len, sr);
+        };
+        _micReceiver.StreamEnded += () => _localAsr.FlushUtterance();
+        _localAsr.StatusChanged += status =>
+            _qrWindow.UpdateAsrStatus(status, LocalAsrService.IsModelReady(), _localAsr.IsDownloading);
+        _localAsr.TextRecognized += (text, ms) =>
+        {
+            if (_config.LocalAsrRequireInputFocus && !_isEditableInputFocused)
+            {
+                _qrWindow.SetActivity($"已丢弃（焦点已离开输入框）：{text}");
+                return;
+            }
+            _injector.EnqueueText(text, _config.AutoEnter ? true : null);
+            _qrWindow.SetActivity($"本地识别({ms}ms) → {text}");
+        };
+        if (_config.LocalAsrEnabled && LocalAsrService.IsModelReady())
+        {
+            _ = _localAsr.EnsureLoadedAsync();
+        }
+        _focusWatchTask = Task.Run(() => FocusWatchLoopAsync(_focusWatchCts.Token));
         _clipboardWatcher.PcClipboardTextCopied += text =>
         {
             _injector.CancelEphemeralPhoneClipboard();
@@ -269,10 +312,154 @@ public sealed class TrayApplicationContext : ApplicationContext
         RefreshMenuChecks();
     }
 
+    private async Task FocusWatchLoopAsync(CancellationToken ct)
+    {
+        bool prevFocused = false;
+        bool phoneSlept = false;
+        long unfocusedSinceTicks = 0;
+
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                if (_config.LocalAsrEnabled && _config.LocalAsrRequireInputFocus)
+                {
+                    var st = PcInputReader.CheckEditableFocus();
+                    _isEditableInputFocused = st.IsEditableInput;
+                    _focusedAppName = st.AppName;
+
+                    if (st.IsEditableInput)
+                    {
+                        unfocusedSinceTicks = 0;
+                        bool wasSlept = phoneSlept;
+                        phoneSlept = false;
+                        // 若未真正休眠，_hostFocusActive 已为 true，零多余 UDP 发包、0ms 瞬开
+                        _micReceiver.SetHostFocusActive(true);
+
+                        if (!prevFocused && _localAsr.IsReady)
+                        {
+                            string tag = string.IsNullOrEmpty(st.AppName) ? "" : $" [{st.AppName}]";
+                            string msg = wasSlept
+                                ? $"输入框就绪{tag}（已唤醒手机监听）"
+                                : $"输入框就绪{tag}（手机热待命，零延迟）";
+                            _qrWindow.UpdateAsrStatus(msg, LocalAsrService.IsModelReady(), _localAsr.IsDownloading);
+                        }
+                    }
+                    else
+                    {
+                        long nowTicks = DateTime.UtcNow.Ticks;
+                        if (prevFocused || unfocusedSinceTicks == 0)
+                        {
+                            // 焦点刚离开输入框：立刻清电脑缓冲停止上屏（0ms 防误输），但暂不休眠手机
+                            unfocusedSinceTicks = nowTicks;
+                            _localAsr.ClearBuffer();
+                            int grace = Math.Clamp(_config.PhoneSleepGraceSeconds, 0, 300);
+                            if (grace > 0 && !phoneSlept)
+                            {
+                                _qrWindow.UpdateAsrStatus($"焦点已离开（暂停识别，{grace}s 后休眠手机）", LocalAsrService.IsModelReady(), _localAsr.IsDownloading);
+                            }
+                        }
+
+                        int graceSec = Math.Clamp(_config.PhoneSleepGraceSeconds, 0, 300);
+                        double awaySec = (nowTicks - unfocusedSinceTicks) / (double)TimeSpan.TicksPerSecond;
+                        if (!phoneSlept && awaySec >= graceSec)
+                        {
+                            // 离开输入框满宽限期（默认 15s）后才通知手机停录进入真硬件休眠
+                            phoneSlept = true;
+                            _micReceiver.SetHostFocusActive(false);
+                            _qrWindow.UpdateAsrStatus("焦点不在输入框（手机已自动休眠）", LocalAsrService.IsModelReady(), _localAsr.IsDownloading);
+                        }
+                    }
+                    prevFocused = st.IsEditableInput;
+                }
+                else
+                {
+                    _isEditableInputFocused = true;
+                    unfocusedSinceTicks = 0;
+                    phoneSlept = false;
+                    _micReceiver.SetHostFocusActive(true);
+                    prevFocused = true;
+                }
+                await Task.Delay(250, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch
+            {
+                try { await Task.Delay(500, ct); } catch { break; }
+            }
+        }
+    }
+
+    private void ToggleRequireFocusFromMenu()
+    {
+        bool next = !_config.LocalAsrRequireInputFocus;
+        _config.LocalAsrRequireInputFocus = next;
+        _config.Save();
+        OnRequireFocusToggled(next);
+        RefreshMenuChecks();
+        _qrWindow.SyncControlsFromConfig();
+    }
+
+    private void OnRequireFocusToggled(bool requireFocus)
+    {
+        if (!requireFocus)
+        {
+            _isEditableInputFocused = true;
+            _micReceiver.SetHostFocusActive(true);
+            _qrWindow.UpdateAsrStatus(_localAsr.IsReady ? "全局识别已开启（不限焦点）" : _localAsr.StatusText, LocalAsrService.IsModelReady(), _localAsr.IsDownloading);
+        }
+        else
+        {
+            _qrWindow.UpdateAsrStatus("已开启：仅焦点在输入框时唤醒手机监听", LocalAsrService.IsModelReady(), _localAsr.IsDownloading);
+        }
+    }
+
+    private void ToggleLocalAsrFromMenu()
+    {
+        bool next = !_config.LocalAsrEnabled;
+        _config.LocalAsrEnabled = next;
+        _config.Save();
+        OnLocalAsrToggled(next);
+        RefreshMenuChecks();
+        _qrWindow.SyncControlsFromConfig();
+    }
+
+    private void OnLocalAsrToggled(bool enabled)
+    {
+        if (!enabled)
+        {
+            _localAsr.ClearBuffer();
+            _qrWindow.UpdateAsrStatus("已关闭", LocalAsrService.IsModelReady(), _localAsr.IsDownloading);
+            return;
+        }
+        if (LocalAsrService.IsModelReady())
+        {
+            _ = _localAsr.EnsureLoadedAsync();
+        }
+        else
+        {
+            _ = DownloadAsrModelAsync();
+        }
+    }
+
+    private async Task DownloadAsrModelAsync()
+    {
+        bool ok = await _localAsr.DownloadModelAsync();
+        if (ok && _config.LocalAsrEnabled)
+        {
+            await _localAsr.EnsureLoadedAsync();
+        }
+    }
+
     private void RefreshMenuChecks()
     {
         _modeClipboardItem.Checked = _config.Mode == InjectionMode.ClipboardRestore;
         _modeSendInputItem.Checked = _config.Mode == InjectionMode.SendInputUnicode;
+        _localAsrMenuItem.Checked = _config.LocalAsrEnabled;
+        _requireFocusMenuItem.Checked = _config.LocalAsrRequireInputFocus;
         _autoEnterItem.Checked = _config.AutoEnter;
         _autoStartItem.Checked = AppConfig.IsAutoStartEnabled();
     }
@@ -362,9 +549,13 @@ public sealed class TrayApplicationContext : ApplicationContext
     private async Task ExitAppAsync()
     {
         _trayIcon.Visible = false;
+        _focusWatchCts.Cancel();
+        try { _focusWatchTask?.Wait(300); } catch { }
+        _focusWatchCts.Dispose();
         _micStatusTimer.Stop();
         _micStatusTimer.Dispose();
         _micReceiver.Dispose();
+        _localAsr.Dispose();
         _clipboardWatcher.Dispose();
         await _server.DisposeAsync();
         _injector.Dispose();

@@ -561,11 +561,11 @@ public class FloatingBallService extends Service {
 
     private void onBallDoubleTapMic() {
         String state = MicStreamService.readCrossProcessState(this);
-        if (state.startsWith("cont_") || "muted".equals(state) || "streaming".equals(state) || "standby".equals(state)) {
+        if (state.startsWith("cont_") || "host_sleep".equals(state) || "muted".equals(state) || "streaming".equals(state) || "standby".equals(state)) {
             stopMicFromFloat("已暂停持续监听");
         } else {
             startMicActionFromFloat(MicStreamService.ACTION_START_CONTINUOUS, "start_continuous",
-                    "已开启持续监听对话（不退出，再双击暂停）");
+                    "已开启持续监听对话（移出输入框自动休眠，再双击暂停）");
         }
     }
 
@@ -643,6 +643,10 @@ public class FloatingBallService extends Service {
                 c1 = Color.parseColor("#EA580C");
                 c2 = Color.parseColor("#F59E0B");
                 glyph = "●";
+            } else if ("host_sleep".equals(state)) {
+                c1 = Color.parseColor("#334155");
+                c2 = Color.parseColor("#475569");
+                glyph = "💤";
             } else if ("cont_streaming".equals(state) || "streaming".equals(state)) {
                 c1 = Color.parseColor("#DC2626");
                 c2 = Color.parseColor("#9333EA");
@@ -675,6 +679,10 @@ public class FloatingBallService extends Service {
                 micTogglePanelBtn.setText("● 单次说话中（点此暂停）");
                 btnBg.setColor(Color.parseColor("#EA580C"));
                 btnBg.setStroke(dp(1), Color.parseColor("#FCD34D"));
+            } else if ("host_sleep".equals(state)) {
+                micTogglePanelBtn.setText("💤 已自动休眠（电脑未在输入框）");
+                btnBg.setColor(Color.parseColor("#334155"));
+                btnBg.setStroke(dp(1), Color.parseColor("#94A3B8"));
             } else if ("cont_streaming".equals(state) || "streaming".equals(state)) {
                 micTogglePanelBtn.setText("∞ 持续监听中（点此暂停）");
                 btnBg.setColor(Color.parseColor("#DC2626"));

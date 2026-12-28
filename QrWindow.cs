@@ -6,6 +6,9 @@ public sealed class QrWindow : Form
     private readonly Func<Task> _onResetToken;
     private readonly Func<Task> _onPushUpdate;
     private readonly Action _onConfigChanged;
+    private readonly Action<bool>? _onLocalAsrToggled;
+    private readonly Func<Task>? _onDownloadAsrModel;
+    private readonly Action<bool>? _onRequireFocusToggled;
 
     private readonly PictureBox _qrBox;
     private readonly ComboBox _ipCombo;
@@ -13,6 +16,10 @@ public sealed class QrWindow : Form
     private readonly Label _statusLabel;
     private readonly ComboBox _modeCombo;
     private readonly CheckBox _autoEnterCheck;
+    private readonly CheckBox _localAsrCheck;
+    private readonly CheckBox _requireFocusCheck;
+    private readonly Button _downloadAsrBtn;
+    private readonly Label _localAsrStatusLabel;
     private readonly Label _apkStatusLabel;
     private readonly Label _micStatusLabel;
     private readonly Label _activityLabel;
@@ -25,19 +32,25 @@ public sealed class QrWindow : Form
         AppConfig config,
         Func<Task> onResetToken,
         Func<Task> onPushUpdate,
-        Action onConfigChanged)
+        Action onConfigChanged,
+        Action<bool>? onLocalAsrToggled = null,
+        Func<Task>? onDownloadAsrModel = null,
+        Action<bool>? onRequireFocusToggled = null)
     {
         _config = config;
         _onResetToken = onResetToken;
         _onPushUpdate = onPushUpdate;
         _onConfigChanged = onConfigChanged;
+        _onLocalAsrToggled = onLocalAsrToggled;
+        _onDownloadAsrModel = onDownloadAsrModel;
+        _onRequireFocusToggled = onRequireFocusToggled;
 
         Text = "局域网语音输入联动";
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(450, 668);
+        ClientSize = new Size(450, 756);
         BackColor = Color.FromArgb(248, 250, 252);
         Font = new Font("Microsoft YaHei UI", 9.5f);
         try
@@ -229,14 +242,62 @@ public sealed class QrWindow : Form
             _onConfigChanged();
         };
 
-        _activityLabel = new Label
+        _localAsrCheck = new CheckBox
         {
-            Text = "扫码后可直接使用网页版，也能在页面顶部一键下载安装 Android App",
-            Font = new Font("Microsoft YaHei UI", 8.5f),
-            ForeColor = Color.FromArgb(100, 116, 139),
+            Text = "本地离线语音识别并自动上屏（SenseVoice）",
+            Checked = _config.LocalAsrEnabled,
+            ForeColor = Color.FromArgb(15, 23, 42),
+            Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold),
+            Bounds = new Rectangle(24, 540, 304, 26)
+        };
+        _localAsrCheck.CheckedChanged += (_, _) =>
+        {
+            _config.LocalAsrEnabled = _localAsrCheck.Checked;
+            _config.Save();
+            _onLocalAsrToggled?.Invoke(_localAsrCheck.Checked);
+            _onConfigChanged();
+        };
+
+        _downloadAsrBtn = new Button
+        {
+            Text = LocalAsrService.IsModelReady() ? "模型就绪" : "下载模型",
+            Enabled = !LocalAsrService.IsModelReady(),
+            Bounds = new Rectangle(332, 539, 94, 26),
+            FlatStyle = FlatStyle.System
+        };
+        _downloadAsrBtn.Click += async (_, _) =>
+        {
+            if (_onDownloadAsrModel != null)
+            {
+                _downloadAsrBtn.Enabled = false;
+                _downloadAsrBtn.Text = "下载中...";
+                await _onDownloadAsrModel();
+            }
+        };
+
+        _requireFocusCheck = new CheckBox
+        {
+            Text = "仅光标焦点在输入框时识别（移出输入框不识别）",
+            Checked = _config.LocalAsrRequireInputFocus,
+            ForeColor = Color.FromArgb(51, 65, 85),
+            Bounds = new Rectangle(24, 566, 402, 24)
+        };
+        _requireFocusCheck.CheckedChanged += (_, _) =>
+        {
+            _config.LocalAsrRequireInputFocus = _requireFocusCheck.Checked;
+            _config.Save();
+            _onRequireFocusToggled?.Invoke(_requireFocusCheck.Checked);
+            _onConfigChanged();
+        };
+
+        _localAsrStatusLabel = new Label
+        {
+            Text = LocalAsrService.IsModelReady() ? "离线识别：模型已就绪" : "离线识别：尚未下载模型（约 155MB 压缩包）",
+            Font = new Font("Microsoft YaHei UI", 8.2f),
+            ForeColor = Color.FromArgb(71, 85, 105),
             AutoSize = false,
             AutoEllipsis = true,
-            Bounds = new Rectangle(24, 588, 402, 62)
+            Bounds = new Rectangle(24, 594, 402, 20)
         };
 
         _micStatusLabel = new Label
@@ -246,7 +307,17 @@ public sealed class QrWindow : Form
             ForeColor = Color.FromArgb(71, 85, 105),
             AutoSize = false,
             AutoEllipsis = true,
-            Bounds = new Rectangle(24, 548, 402, 32)
+            Bounds = new Rectangle(24, 620, 402, 34)
+        };
+
+        _activityLabel = new Label
+        {
+            Text = "扫码后可直接使用网页版，也能在页面顶部一键下载安装 Android App",
+            Font = new Font("Microsoft YaHei UI", 8.5f),
+            ForeColor = Color.FromArgb(100, 116, 139),
+            AutoSize = false,
+            AutoEllipsis = true,
+            Bounds = new Rectangle(24, 662, 402, 76)
         };
 
         Controls.AddRange(
@@ -256,6 +327,7 @@ public sealed class QrWindow : Form
             _urlBox, copyBtn, pushUpdateBtn, resetTokenBtn,
             _apkStatusLabel,
             modeLabel, _modeCombo, _autoEnterCheck,
+            _localAsrCheck, _downloadAsrBtn, _requireFocusCheck, _localAsrStatusLabel,
             _micStatusLabel,
             _activityLabel
         ]);
@@ -303,8 +375,27 @@ public sealed class QrWindow : Form
         }
         _modeCombo.SelectedIndex = (int)_config.Mode;
         _autoEnterCheck.Checked = _config.AutoEnter;
+        _localAsrCheck.Checked = _config.LocalAsrEnabled;
+        _requireFocusCheck.Checked = _config.LocalAsrRequireInputFocus;
         UpdateQrAndUrl();
         RefreshApkStatus();
+    }
+
+    public void UpdateAsrStatus(string status, bool modelReady, bool downloading)
+    {
+        if (InvokeRequired)
+        {
+            BeginInvoke(() => UpdateAsrStatus(status, modelReady, downloading));
+            return;
+        }
+        _localAsrStatusLabel.Text = $"离线识别：{status}";
+        _localAsrStatusLabel.ForeColor = status.Contains("失败") || status.Contains("出错")
+            ? Color.FromArgb(220, 38, 38)
+            : (modelReady ? Color.FromArgb(5, 150, 105) : Color.FromArgb(71, 85, 105));
+        _downloadAsrBtn.Text = downloading ? "下载中..." : (modelReady ? "模型就绪" : "下载模型");
+        _downloadAsrBtn.Enabled = !modelReady && !downloading;
+        if (_localAsrCheck.Checked != _config.LocalAsrEnabled)
+            _localAsrCheck.Checked = _config.LocalAsrEnabled;
     }
 
     public void UpdateClientCount(int count)

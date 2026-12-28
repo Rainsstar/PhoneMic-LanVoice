@@ -58,17 +58,20 @@ public class MicStreamService extends Service {
     private static volatile boolean streaming = false;
     private static volatile boolean muted = false;
     private static volatile boolean sleepingSilence = false;
+    private static volatile boolean hostFocusedSleep = false;
     private static volatile boolean activeEcoMode = true;
     private static volatile boolean singleTurnMode = false;
     private static volatile int currentLevel = 0;
     private static volatile String lastError = "";
 
+    private final Object sleepLock = new Object();
     private volatile boolean keepRunning = false;
     private volatile AudioRecord activeRecorder;
     private volatile DatagramSocket activeSocket;
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
     private Thread workerThread;
+    private Thread ctrlThread;
 
     public static boolean isEcoModePref(android.content.Context ctx) {
         // 使用文件标志支持主进程与 :float 悬浮球进程跨进程同步（默认无标志 = 省电档）
@@ -133,7 +136,11 @@ public class MicStreamService extends Service {
     }
 
     public static boolean isSleepingSilence() {
-        return streaming && (muted || sleepingSilence);
+        return streaming && (muted || sleepingSilence || hostFocusedSleep);
+    }
+
+    public static boolean isHostFocusedSleep() {
+        return streaming && hostFocusedSleep;
     }
 
     public static boolean isActiveEcoMode() {
@@ -145,6 +152,12 @@ public class MicStreamService extends Service {
         if (value) {
             currentLevel = 0;
             sleepingSilence = true;
+        }
+    }
+
+    private void wakeAudioLoop() {
+        synchronized (sleepLock) {
+            sleepLock.notifyAll();
         }
     }
 
@@ -243,12 +256,14 @@ public class MicStreamService extends Service {
         String action = intent != null ? intent.getAction() : null;
         if (ACTION_STOP.equals(action)) {
             writeCrossProcessState("off");
+            wakeAudioLoop();
             stopSelf();
             return START_NOT_STICKY;
         }
         if (ACTION_TOGGLE.equals(action)) {
             if (keepRunning || streaming) {
                 writeCrossProcessState("off");
+                wakeAudioLoop();
                 stopSelf();
                 return START_NOT_STICKY;
             }
@@ -256,7 +271,8 @@ public class MicStreamService extends Service {
         }
         if (ACTION_TOGGLE_MUTE.equals(action)) {
             setMuted(!muted);
-            writeCrossProcessState(muted ? "muted" : (singleTurnMode ? "single_active" : (sleepingSilence ? "cont_standby" : "cont_streaming")));
+            writeCrossProcessState(muted ? "muted" : (hostFocusedSleep ? "host_sleep" : (singleTurnMode ? "single_active" : (sleepingSilence ? "cont_standby" : "cont_streaming"))));
+            wakeAudioLoop();
             updateNotificationSafe();
             return START_NOT_STICKY;
         }
@@ -270,7 +286,7 @@ public class MicStreamService extends Service {
         if (keepRunning && ACTION_START_CONTINUOUS.equals(action) && singleTurnMode) {
             // 单次说话中双击：无缝升级为持续监听不退出
             singleTurnMode = false;
-            writeCrossProcessState(sleepingSilence ? "cont_standby" : "cont_streaming");
+            writeCrossProcessState(hostFocusedSleep ? "host_sleep" : (sleepingSilence ? "cont_standby" : "cont_streaming"));
             updateNotificationSafe();
             return START_NOT_STICKY;
         }
@@ -278,6 +294,7 @@ public class MicStreamService extends Service {
             boolean eco = isEcoModePref(this);
             activeEcoMode = eco;
             singleTurnMode = wantSingle;
+            hostFocusedSleep = false;
             lastError = "";
             muted = false;
             sleepingSilence = false;
@@ -350,6 +367,35 @@ public class MicStreamService extends Service {
             socket = new DatagramSocket();
             activeSocket = socket;
 
+            // 启动零轮询阻塞控制监听线程，接收电脑端 LVC1（光标进入/移出输入框）指令
+            final DatagramSocket ctrlSock = socket;
+            final int expectedHash = tokenHash;
+            ctrlThread = new Thread(() -> {
+                byte[] ctrlBuf = new byte[32];
+                DatagramPacket ctrlPkt = new DatagramPacket(ctrlBuf, ctrlBuf.length);
+                while (keepRunning && !ctrlSock.isClosed()) {
+                    try {
+                        ctrlSock.receive(ctrlPkt);
+                        if (ctrlPkt.getLength() >= HEADER_BYTES
+                                && ctrlBuf[0] == 'L' && ctrlBuf[1] == 'V'
+                                && ctrlBuf[2] == 'C' && ctrlBuf[3] == '1') {
+                            int hash = getIntLE(ctrlBuf, 4);
+                            if (hash == expectedHash) {
+                                int cmd = getIntLE(ctrlBuf, 8);
+                                boolean sleep = (cmd == 0);
+                                if (hostFocusedSleep != sleep) {
+                                    hostFocusedSleep = sleep;
+                                    wakeAudioLoop();
+                                }
+                            }
+                        }
+                    } catch (Exception e) {
+                        if (!keepRunning || ctrlSock.isClosed()) break;
+                    }
+                }
+            }, "lanvoice-mic-ctrl");
+            ctrlThread.start();
+
             byte[] packetBuf = new byte[HEADER_BYTES + frameBytes];
             packetBuf[0] = 'L';
             packetBuf[1] = 'V';
@@ -398,8 +444,8 @@ public class MicStreamService extends Service {
             while (keepRunning) {
                 long nowMs = System.currentTimeMillis();
 
-                // 静音时真正暂停底层 AudioRecord 采集（麦克风硬件零功耗），仅每 10s 发 1 次心跳保活
-                if (muted) {
+                // 电脑焦点不在输入框 或 手机手动静音：彻底停止 AudioRecord 硬件采集并阻塞休眠（0% CPU）
+                if (muted || hostFocusedSleep) {
                     currentLevel = 0;
                     sleepingSilence = true;
                     preRollLen = 0;
@@ -411,10 +457,20 @@ public class MicStreamService extends Service {
                             recorderPausedForMute = true;
                         } catch (Exception ignored) {
                         }
+                        if (hostFocusedSleep) {
+                            // 休眠期间释放低延迟 Wi-Fi 锁，进一步省电
+                            try {
+                                if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+                            } catch (Exception ignored) {
+                            }
+                            wifiLock = null;
+                        }
                     }
-                    if (!"muted".equals(lastWrittenState)) {
-                        lastWrittenState = "muted";
-                        writeCrossProcessState("muted");
+                    String sleepState = muted ? "muted" : "host_sleep";
+                    if (!sleepState.equals(lastWrittenState)) {
+                        lastWrittenState = sleepState;
+                        writeCrossProcessState(sleepState);
+                        updateNotificationSafe();
                     }
                     if (nowMs - lastTxMs >= KEEPALIVE_INTERVAL_MS) {
                         socket.send(keepAlivePacket);
@@ -424,10 +480,15 @@ public class MicStreamService extends Service {
                         Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT);
                         threadBoosted = false;
                     }
-                    try {
-                        Thread.sleep(250L);
-                    } catch (InterruptedException ie) {
-                        break;
+                    synchronized (sleepLock) {
+                        if (keepRunning && (muted || hostFocusedSleep)) {
+                            try {
+                                long waitMs = Math.max(200L, KEEPALIVE_INTERVAL_MS - (System.currentTimeMillis() - lastTxMs));
+                                sleepLock.wait(waitMs);
+                            } catch (InterruptedException ie) {
+                                break;
+                            }
+                        }
                     }
                     continue;
                 } else if (recorderPausedForMute) {
@@ -435,6 +496,17 @@ public class MicStreamService extends Service {
                         recorder.startRecording();
                         recorderPausedForMute = false;
                         lastSpeechMs = nowMs;
+                        startMs = nowMs;
+                        hasSpoken = false;
+                        if (!ecoMode) {
+                            acquireLocks(false);
+                        }
+                        String wakeState = singleTurnMode ? "single_wait" : "cont_streaming";
+                        if (!wakeState.equals(lastWrittenState)) {
+                            lastWrittenState = wakeState;
+                            writeCrossProcessState(wakeState);
+                            updateNotificationSafe();
+                        }
                     } catch (Exception e) {
                         lastError = "恢复麦克风失败：" + e.getMessage();
                         break;
@@ -606,9 +678,12 @@ public class MicStreamService extends Service {
             streaming = false;
             keepRunning = false;
             sleepingSilence = false;
+            hostFocusedSleep = false;
             singleTurnMode = false;
             currentLevel = 0;
+            wakeAudioLoop();
             writeCrossProcessState("off");
+            ctrlThread = null;
             activeRecorder = null;
             activeSocket = null;
             releaseLocks();
@@ -649,6 +724,13 @@ public class MicStreamService extends Service {
         int pct = (int) ((avg * 360L) / 32768L);
         if (pct < 0) return 0;
         return Math.min(100, pct);
+    }
+
+    private static int getIntLE(byte[] buf, int offset) {
+        return (buf[offset] & 0xFF)
+                | ((buf[offset + 1] & 0xFF) << 8)
+                | ((buf[offset + 2] & 0xFF) << 16)
+                | ((buf[offset + 3] & 0xFF) << 24);
     }
 
     private static void putIntLE(byte[] buf, int offset, int val) {
@@ -738,6 +820,12 @@ public class MicStreamService extends Service {
             }
         }
         releaseLocks();
+        hostFocusedSleep = false;
+        wakeAudioLoop();
+        if (ctrlThread != null) {
+            ctrlThread.interrupt();
+            ctrlThread = null;
+        }
         if (workerThread != null) {
             workerThread.interrupt();
             workerThread = null;
@@ -785,12 +873,14 @@ public class MicStreamService extends Service {
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
 
-        String title = muted ? "🔇 无线麦克风已静音（心跳省电中）"
+        String title = muted ? "🔇 无线麦克风已静音（硬件休眠中）"
+                : (hostFocusedSleep ? "💤 无线麦已自动休眠（电脑不在输入框）"
                 : (singleTurnMode ? "🎙️ 单次说话中（说完自动暂停）"
-                : (activeEcoMode ? "∞ 持续监听中 · 省电档" : "∞ 持续监听中 · 极低延迟档"));
-        String body = muted ? "已停止发包，仅 1Hz 心跳保活"
+                : (activeEcoMode ? "∞ 持续监听中 · 省电档" : "∞ 持续监听中 · 极低延迟档")));
+        String body = muted ? "已停录，仅 10s 心跳保活"
+                : (hostFocusedSleep ? "硬件已停录零监听；点进电脑输入框瞬间自动唤醒"
                 : (singleTurnMode ? "停顿 2.2s 或再点悬浮球即可暂停"
-                : (activeEcoMode ? "不退出对话 · 安静自动停发包省电，双击悬浮球暂停" : "48kHz / 10ms 持续传输，双击悬浮球暂停"));
+                : (activeEcoMode ? "不退出对话 · 安静停发包省电，移出输入框自动休眠" : "48kHz / 10ms 持续传输，移出输入框自动休眠")));
         String muteLabel = muted ? "取消静音" : "静音";
 
         return builder

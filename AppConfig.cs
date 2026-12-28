@@ -22,6 +22,10 @@ public sealed class AppConfig
     public string? PreferredIp { get; set; }
     public string? MicOutputDeviceName { get; set; }
     public float MicGain { get; set; } = 1.0f;
+    public bool LocalAsrEnabled { get; set; } = false;
+    public bool LocalAsrRequireInputFocus { get; set; } = true;
+    public int PhoneSleepGraceSeconds { get; set; } = 15;
+    public string LocalAsrLanguage { get; set; } = "auto";
 
     public static string ConfigDirectory =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LanVoiceInput");
@@ -52,6 +56,7 @@ public sealed class AppConfig
                     if (string.IsNullOrWhiteSpace(cfg.Token)) cfg.Token = GenerateToken();
                     if (float.IsNaN(cfg.MicGain) || float.IsInfinity(cfg.MicGain)) cfg.MicGain = 1.0f;
                     cfg.MicGain = Math.Clamp(cfg.MicGain, 0.5f, 3.0f);
+                    cfg.PhoneSleepGraceSeconds = Math.Clamp(cfg.PhoneSleepGraceSeconds, 0, 300);
                     return cfg;
                 }
             }

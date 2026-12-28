@@ -701,6 +701,7 @@ public static class MobilePage
       let on = !!window.AndroidBridge.isWirelessMicEnabled();
       let muted = false;
       let sleeping = false;
+      let hostSleep = false;
       let ecoMode = true;
       let level = 0;
       let err = '';
@@ -710,6 +711,7 @@ public static class MobilePage
           on = !!st.streaming;
           muted = !!st.muted;
           sleeping = !!st.sleeping;
+          hostSleep = !!st.hostSleep;
           if (typeof st.ecoMode === 'boolean') ecoMode = st.ecoMode;
           level = Number(st.level || 0);
           err = st.error || '';
@@ -723,10 +725,11 @@ public static class MobilePage
           : '⚡ 极低延迟档（48kHz · 连续发包）点此切换';
       }
       micBtn.classList.toggle('mic-on', on && !muted && !sleeping);
-      micBtn.classList.toggle('mic-standby', on && !muted && sleeping);
-      micBtn.classList.toggle('mic-muted', on && muted);
+      micBtn.classList.toggle('mic-standby', on && !muted && sleeping && !hostSleep);
+      micBtn.classList.toggle('mic-muted', on && (muted || hostSleep));
       if (on) {
         if (muted) micBtn.textContent = '🔇 静音省电中（点击关闭）';
+        else if (hostSleep) micBtn.textContent = '💤 已自动休眠（点进电脑输入框唤醒）';
         else if (sleeping) micBtn.textContent = '💤 节能待机中（开口即传 · 点击关闭）';
         else micBtn.textContent = `🔴 无线麦传输中 ${level}%（点击关闭）`;
         if (typeof window.AndroidBridge.setWirelessMicMuted === 'function') {

@@ -42,6 +42,9 @@ public sealed class UdpMicReceiver : IDisposable
     private int _activeSampleRate = DefaultSampleRate;
     private string _activeDeviceName = "";
     private long _lastPacketTicks;
+    private long _lastSleepEchoTicks;
+    private volatile IPEndPoint? _lastPhoneEndPoint;
+    private volatile bool _hostFocusActive = true;
     private volatile bool _isStreaming;
     private volatile bool _isMuted;
     private volatile bool _isStandbySilence;
@@ -60,6 +63,8 @@ public sealed class UdpMicReceiver : IDisposable
 
     public event Action<bool, string>? StreamingStateChanged;
     public event Action<string>? ActivityLogged;
+    public event Action<byte[], int, int, int>? AudioFrameReceived;
+    public event Action? StreamEnded;
 
     public int UdpPort => _config.Port + 1;
     public bool IsStreaming => _isStreaming;
@@ -182,6 +187,46 @@ public sealed class UdpMicReceiver : IDisposable
         _idleWatchTask = Task.Run(() => IdleWatchLoopAsync(_cts.Token));
     }
 
+    public void SetHostFocusActive(bool active)
+    {
+        bool changed = _hostFocusActive != active;
+        _hostFocusActive = active;
+        if (changed && _lastPhoneEndPoint != null)
+        {
+            SendHostControlPacket(active ? 1 : 0, sendTwice: true);
+        }
+    }
+
+    private void SendHostControlPacket(int cmd, bool sendTwice)
+    {
+        var ep = _lastPhoneEndPoint;
+        var udp = _udp;
+        if (ep == null || udp == null) return;
+
+        var pkt = new byte[HeaderSize];
+        pkt[0] = (byte)'L';
+        pkt[1] = (byte)'V';
+        pkt[2] = (byte)'C';
+        pkt[3] = (byte)'1';
+        BitConverter.TryWriteBytes(pkt.AsSpan(4, 4), ComputeTokenHash(_config.Token));
+        BitConverter.TryWriteBytes(pkt.AsSpan(8, 4), cmd);
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await udp.SendAsync(pkt, pkt.Length, ep);
+                if (sendTwice)
+                {
+                    await Task.Delay(80);
+                    if (_lastPhoneEndPoint != null && _udp != null)
+                        await _udp.SendAsync(pkt, pkt.Length, ep);
+                }
+            }
+            catch { }
+        });
+    }
+
     public void ReloadOutputDevice()
     {
         bool wasStreaming = _isStreaming;
@@ -236,6 +281,7 @@ public sealed class UdpMicReceiver : IDisposable
                 {
                     bool wasStreaming = _isStreaming;
                     string prevName = _activeDeviceName;
+                    _lastPhoneEndPoint = null;
                     lock (_audioLock)
                     {
                         CloseWaveOutLocked();
@@ -246,17 +292,20 @@ public sealed class UdpMicReceiver : IDisposable
                     _hasLastSeq = false;
                     if (wasStreaming)
                     {
+                        StreamEnded?.Invoke();
                         StreamingStateChanged?.Invoke(false, prevName);
                         ActivityLogged?.Invoke("无线麦克风已暂停");
                     }
                     continue;
                 }
 
-                Interlocked.Exchange(ref _lastPacketTicks, DateTime.UtcNow.Ticks);
+                _lastPhoneEndPoint = res.RemoteEndPoint;
+                long nowTicks = DateTime.UtcNow.Ticks;
+                Interlocked.Exchange(ref _lastPacketTicks, nowTicks);
 
                 if (isKeepAlive)
                 {
-                    // 省电模式静音/无人说话时的 1Hz 心跳保活包（不触发断开提示）
+                    // 省电模式静音/无人说话时的 10s 心跳保活包（不强制截断正在说的句子，由 ASR 统一 0.95s 静音断句）
                     int kaRate = BitConverter.ToInt32(buf, 8);
                     if (kaRate is EcoSampleRate or DefaultSampleRate)
                         _activeSampleRate = kaRate;
@@ -269,6 +318,23 @@ public sealed class UdpMicReceiver : IDisposable
                         _isStreaming = true;
                         StreamingStateChanged?.Invoke(true, target.Name);
                         ActivityLogged?.Invoke($"无线麦克风已接入（节能待机）→ {target.Name}");
+                    }
+                    // 若当前电脑焦点不在输入框，主动通知手机保持休眠
+                    if (!_hostFocusActive && (nowTicks - Interlocked.Read(ref _lastSleepEchoTicks)) > TimeSpan.FromMilliseconds(500).Ticks)
+                    {
+                        Interlocked.Exchange(ref _lastSleepEchoTicks, nowTicks);
+                        SendHostControlPacket(0, sendTwice: false);
+                    }
+                    continue;
+                }
+
+                // 若电脑焦点不在输入框且启用了焦点门控，立刻回发 LVC1(0) 让手机硬件休眠
+                if (!_hostFocusActive)
+                {
+                    if ((nowTicks - Interlocked.Read(ref _lastSleepEchoTicks)) > TimeSpan.FromMilliseconds(500).Ticks)
+                    {
+                        Interlocked.Exchange(ref _lastSleepEchoTicks, nowTicks);
+                        SendHostControlPacket(0, sendTwice: false);
                     }
                     continue;
                 }
@@ -319,8 +385,10 @@ public sealed class UdpMicReceiver : IDisposable
                     }
                     _isStreaming = false;
                     _isStandbySilence = false;
+                    _lastPhoneEndPoint = null;
                     _audioLevelPercent = 0;
                     _hasLastSeq = false;
+                    StreamEnded?.Invoke();
                     StreamingStateChanged?.Invoke(false, _activeDeviceName);
                     ActivityLogged?.Invoke("无线麦克风已停止");
                 }
@@ -448,6 +516,11 @@ public sealed class UdpMicReceiver : IDisposable
                     // 适度放大语音显示动态范围，方便肉眼判断是否收到有效人声
                     int level = (int)Math.Clamp(Math.Round(rms * 320.0), 0, 100);
                     _audioLevelPercent = level;
+                }
+                // 把增益后的单声道 PCM16 副本送给本地离线语音识别（不阻塞虚拟声卡输出）
+                if (AudioFrameReceived != null)
+                {
+                    AudioFrameReceived.Invoke(chosen.Data, 0, length, sampleRate);
                 }
             }
 

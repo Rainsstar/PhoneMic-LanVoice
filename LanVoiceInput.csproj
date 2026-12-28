@@ -21,4 +21,8 @@
     <None Remove="SetupHelper\**" />
   </ItemGroup>
 
+  <ItemGroup>
+    <PackageReference Include="org.k2fsa.sherpa.onnx" Version="2.0.4" />
+  </ItemGroup>
+
 </Project>

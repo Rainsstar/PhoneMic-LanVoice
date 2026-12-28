@@ -981,6 +981,7 @@ public class MainActivity extends Activity {
                 obj.put("streaming", MicStreamService.isStreaming());
                 obj.put("muted", MicStreamService.isMuted());
                 obj.put("sleeping", MicStreamService.isSleepingSilence());
+                obj.put("hostSleep", MicStreamService.isHostFocusedSleep());
                 obj.put("ecoMode", MicStreamService.isEcoModePref(MainActivity.this));
                 obj.put("level", MicStreamService.getCurrentLevel());
                 obj.put("error", MicStreamService.getLastError());
